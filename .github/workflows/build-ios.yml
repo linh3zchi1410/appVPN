@@ -1,1 +1,826 @@
+name: Build VPN5G.ONLINE (APK, IPA & Windows)
 
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK (sing-box)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Android SDK 36 & NDK 28
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' \
+            'build-tools;36.0.0' \
+            'ndk;28.0.13004108' \
+            'ndk;28.2.13676358'
+
+      - name: Generate Android native scaffold
+        run: |
+          flutter create --platforms=android --org com.vpn5g --project-name vpn5g_online .
+          rm -rf test
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # 1. Update app label and ensure INTERNET permission in AndroidManifest.xml
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          txt = re.sub(r'android:label="[^"]+"', 'android:label="VPN5G.ONLINE"', txt, count=1)
+          if 'android.permission.INTERNET' not in txt:
+              txt = txt.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          manifest.write_text(txt, encoding="utf-8")
+
+          # 2. Patch Flutter-generated android/app/build.gradle.kts in-place
+          #    (keeps Flutter's own AGP 9.1.1+ / Gradle 9.5+ and MainActivity namespace intact)
+          gradle = Path("android/app/build.gradle.kts")
+          gtxt = gradle.read_text(encoding="utf-8")
+          gtxt = re.sub(r'compileSdk\s*=\s*[^\n]+', 'compileSdk = 36', gtxt)
+          gtxt = re.sub(r'ndkVersion\s*=\s*[^\n]+', 'ndkVersion = "28.2.13676358"', gtxt)
+          gtxt = re.sub(r'applicationId\s*=\s*"[^"]+"', 'applicationId = "com.vpn5g.online"', gtxt)
+          gtxt = re.sub(r'minSdk\s*=\s*[^\n]+', 'minSdk = 24', gtxt)
+          gtxt = re.sub(r'targetSdk\s*=\s*[^\n]+', 'targetSdk = 36', gtxt)
+          gradle.write_text(gtxt, encoding="utf-8")
+          print("Patched android/app/build.gradle.kts successfully.")
+          PY
+
+          python3 -m pip install --quiet pillow
+          python3 - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+
+          src = Image.open("assets/icon/app_icon.png").convert("RGBA")
+          res = Path("android/app/src/main/res")
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, sz in sizes.items():
+              out = res / folder
+              out.mkdir(parents=True, exist_ok=True)
+              src.resize((sz, sz), Image.Resampling.LANCZOS).save(out / "ic_launcher.png")
+          print("Generated Android launcher icons from assets/icon/app_icon.png")
+          PY
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Build sing-box native core for Android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.0.13004108
+        run: |
+          dart run sing_box_flutter build --target android --android-abis arm64-v8a,armeabi-v7a
+          rm -rf ~/.cache/go-build /tmp/go-*
+          df -h
+
+      - name: Analyze Dart code
+        run: flutter analyze lib --no-fatal-infos --no-fatal-warnings
+
+      - name: Build Universal & Split APKs
+        run: |
+          flutter build apk --release --target-platform android-arm64,android-arm
+          mkdir -p dist/android
+          cp build/app/outputs/flutter-apk/app-release.apk dist/android/VPN5G.ONLINE-universal.apk
+          flutter build apk --release --split-per-abi --target-platform android-arm64,android-arm
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/android/VPN5G.ONLINE-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk dist/android/VPN5G.ONLINE-armeabi-v7a.apk
+          ls -lh dist/android
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VPN5G.ONLINE-Android-APK
+          path: dist/android/*.apk
+
+  build-ios:
+    name: Build iOS IPA (sing-box for ESign & TrollStore)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate iOS scaffold (CocoaPods mode)
+        run: |
+          flutter config --no-enable-swift-package-manager
+          flutter create --platforms=ios --org com.vpn5g --project-name vpn5g_online .
+          rm -rf test
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName VPN5G.ONLINE" ios/Runner/Info.plist || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string VPN5G.ONLINE" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName VPN5G.ONLINE" ios/Runner/Info.plist
+
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+
+          icon_src = Path("assets/icon/app_icon.png")
+          iconset = Path("ios/Runner/Assets.xcassets/AppIcon.appiconset")
+          contents = json.loads((iconset / "Contents.json").read_text(encoding="utf-8"))
+          count = 0
+          for entry in contents.get("images", []):
+              fname = entry.get("filename")
+              size_str = entry.get("size", "")
+              scale_str = entry.get("scale", "1x")
+              if not fname or "x" not in size_str:
+                  continue
+              base = float(size_str.split("x")[0])
+              scale = int(scale_str.replace("x", ""))
+              px = int(round(base * scale))
+              out_file = iconset / fname
+              subprocess.run(
+                  ["sips", "-z", str(px), str(px), str(icon_src), "--out", str(out_file)],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              count += 1
+          print(f"Generated {count} iOS AppIcon images from {icon_src}")
+          PY
+
+      - name: Create PacketTunnel Network Extension & Entitlements
+        run: |
+          mkdir -p ios/PacketTunnel
+
+          cat > ios/Runner/Runner.entitlements <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.vpn5g.online</string>
+            </array>
+            <key>com.apple.developer.networking.networkextension</key>
+            <array>
+              <string>packet-tunnel-provider</string>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+
+          cat > ios/PacketTunnel/PacketTunnel.entitlements <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.vpn5g.online</string>
+            </array>
+            <key>com.apple.developer.networking.networkextension</key>
+            <array>
+              <string>packet-tunnel-provider</string>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+
+          cat > ios/PacketTunnel/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key>
+            <string>VPN5G.ONLINE Tunnel</string>
+            <key>CFBundleExecutable</key>
+            <string>$(EXECUTABLE_NAME)</string>
+            <key>CFBundleIdentifier</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>$(PRODUCT_NAME)</string>
+            <key>CFBundlePackageType</key>
+            <string>XPC!</string>
+            <key>CFBundleShortVersionString</key>
+            <string>2.0.0</string>
+            <key>CFBundleVersion</key>
+            <string>2</string>
+            <key>NSExtension</key>
+            <dict>
+              <key>NSExtensionPointIdentifier</key>
+              <string>com.apple.networkextension.packet-tunnel</string>
+              <key>NSExtensionPrincipalClass</key>
+              <string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          cat > ios/PacketTunnel/PacketTunnelProvider.swift <<'SWIFT'
+          import sing_box_flutter
+
+          final class PacketTunnelProvider: SingBoxPacketTunnelProvider {}
+          SWIFT
+
+          cat > ios/Runner/AppDelegate.swift <<'SWIFT'
+          import Flutter
+          import UIKit
+
+          @main
+          @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+            private var nativeInfoChannel: FlutterMethodChannel?
+
+            override func application(
+              _ application: UIApplication,
+              didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+            ) -> Bool {
+              return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+            }
+
+            func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+              GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+              let messenger = engineBridge.applicationRegistrar.messenger()
+              nativeInfoChannel = FlutterMethodChannel(
+                name: "vpn5g/native_info",
+                binaryMessenger: messenger
+              )
+              nativeInfoChannel?.setMethodCallHandler { [weak self] call, result in
+                if call.method == "getBundleInfo" {
+                  result(self?.detectBundleInfo() ?? [:])
+                } else {
+                  result(FlutterMethodNotImplemented)
+                }
+              }
+            }
+
+            private func detectBundleInfo() -> [String: String] {
+              let bundleId = Bundle.main.bundleIdentifier ?? "com.vpn5g.online"
+              var extensionBundleId = "\(bundleId).PacketTunnel"
+              var source = "bundle-default"
+
+              if let pluginsURL = Bundle.main.builtInPlugInsURL,
+                 let entries = try? FileManager.default.contentsOfDirectory(
+                   at: pluginsURL,
+                   includingPropertiesForKeys: nil
+                 ) {
+                for url in entries where url.pathExtension == "appex" {
+                  let plistURL = url.appendingPathComponent("Info.plist")
+                  if let dict = NSDictionary(contentsOf: plistURL),
+                     let extId = dict["CFBundleIdentifier"] as? String,
+                     !extId.isEmpty {
+                    extensionBundleId = extId
+                    break
+                  }
+                }
+              }
+
+              var candidates: [String] = []
+              var provGroups: [String] = []
+              var hasNetExt = "unknown"
+              if let provisionURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+                 let data = try? Data(contentsOf: provisionURL),
+                 let raw = String(data: data, encoding: .isoLatin1),
+                 let start = raw.range(of: "<plist"),
+                 let end = raw.range(of: "</plist>") {
+                let xml = String(raw[start.lowerBound..<end.upperBound])
+                if let xmlData = xml.data(using: .utf8),
+                   let rawPlist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil),
+                   let plist = rawPlist as? [String: Any],
+                   let entitlements = plist["Entitlements"] as? [String: Any] {
+                  if let groups = entitlements["com.apple.security.application-groups"] as? [String] {
+                    provGroups = groups
+                    for g in groups where !g.contains("*") && !g.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
+                      candidates.append(g)
+                    }
+                  }
+                  if let ne = entitlements["com.apple.developer.networking.networkextension"] as? [String], !ne.isEmpty {
+                    hasNetExt = ne.joined(separator: ",")
+                  } else {
+                    hasNetExt = "MISSING"
+                  }
+                }
+              }
+              candidates.append("group.\(bundleId)")
+              candidates.append("group.com.vpn5g.online")
+
+              var chosenGroup = "group.\(bundleId)"
+              for group in candidates {
+                if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
+                  chosenGroup = group
+                  source = "container-verified"
+                  break
+                }
+              }
+
+              return [
+                "bundleId": bundleId,
+                "extensionBundleId": extensionBundleId,
+                "appGroup": chosenGroup,
+                "source": source,
+                "provGroups": provGroups.isEmpty ? "NONE" : provGroups.joined(separator: ","),
+                "provNetExt": hasNetExt
+              ]
+            }
+          }
+          SWIFT
+
+          cat > ios/Podfile <<'RUBY'
+          platform :ios, '15.0'
+          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+
+          project 'Runner', {
+            'Debug' => :debug,
+            'Profile' => :release,
+            'Release' => :release,
+          }
+
+          def flutter_root
+            generated_xcode_build_settings_path = File.expand_path(File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
+            unless File.exist?(generated_xcode_build_settings_path)
+              raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get first."
+            end
+
+            File.foreach(generated_xcode_build_settings_path) do |line|
+              matches = line.match(/FLUTTER_ROOT\=(.*)/)
+              return matches[1].strip if matches
+            end
+            raise "FLUTTER_ROOT not found in #{generated_xcode_build_settings_path}."
+          end
+
+          require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+          flutter_ios_podfile_setup
+
+          target 'Runner' do
+            use_frameworks!
+            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+          end
+
+          target 'PacketTunnel' do
+            use_frameworks!
+            pod 'sing_box_flutter/PacketTunnel', :path => '.symlinks/plugins/sing_box_flutter/ios'
+          end
+
+          post_install do |installer|
+            installer.pods_project.targets.each do |target|
+              flutter_additional_ios_build_settings(target)
+              target.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                config.build_settings['CODE_SIGN_IDENTITY'] = ''
+              end
+            end
+          end
+          RUBY
+
+      - name: Configure Xcode project with PacketTunnel target
+        run: |
+          ruby -e "require 'xcodeproj'" 2>/dev/null || gem install xcodeproj --no-document
+          ruby - <<'RUBY'
+          require 'xcodeproj'
+
+          project = Xcodeproj::Project.open('ios/Runner.xcodeproj')
+          runner = project.targets.find { |t| t.name == 'Runner' }
+          raise 'Runner target missing' unless runner
+
+          project.objects.to_a.each do |object|
+            if object.isa == 'PBXBuildFile' && object.display_name.to_s.include?('FlutterGeneratedPluginSwiftPackage')
+              object.remove_from_project
+            elsif object.isa == 'XCSwiftPackageProductDependency' && object.product_name.to_s == 'FlutterGeneratedPluginSwiftPackage'
+              object.remove_from_project
+            elsif object.isa == 'XCLocalSwiftPackageReference' && object.relative_path.to_s.include?('FlutterGeneratedPluginSwiftPackage')
+              object.remove_from_project
+            elsif object.isa == 'PBXFileReference' && object.path.to_s.include?('FlutterGeneratedPluginSwiftPackage')
+              object.remove_from_project
+            end
+          end
+
+          extension = project.targets.find { |t| t.name == 'PacketTunnel' }
+          extension ||= project.new_target(:app_extension, 'PacketTunnel', :ios, '15.0')
+
+          group = project.main_group.groups.find { |g| g.path == 'PacketTunnel' }
+          group ||= project.main_group.new_group('PacketTunnel', 'PacketTunnel')
+          ['PacketTunnelProvider.swift', 'Info.plist', 'PacketTunnel.entitlements'].each do |name|
+            ref = group.files.find { |f| f.path == name } || group.new_file(name)
+            if name.end_with?('.swift') && !extension.source_build_phase.files_references.include?(ref)
+              extension.source_build_phase.add_file_reference(ref)
+            end
+          end
+
+          project.build_configurations.each do |config|
+            config.build_settings.delete('DEVELOPMENT_TEAM')
+            config.build_settings.delete('PROVISIONING_PROFILE_SPECIFIER')
+            config.build_settings.delete('CODE_SIGN_IDENTITY[sdk=iphoneos*]')
+            config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+            config.build_settings['CODE_SIGN_STYLE'] = 'Manual'
+            config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+            config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+            config.build_settings['CODE_SIGN_IDENTITY'] = ''
+            config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+          end
+
+          project.root_object.attributes['TargetAttributes'] ||= {}
+          [runner, extension].each do |t|
+            project.root_object.attributes['TargetAttributes'][t.uuid] ||= {}
+            project.root_object.attributes['TargetAttributes'][t.uuid]['ProvisioningStyle'] = 'Manual'
+            project.root_object.attributes['TargetAttributes'][t.uuid].delete('DevelopmentTeam')
+          end
+
+          project.targets.each do |target|
+            target.build_configurations.each do |config|
+              config.build_settings.delete('DEVELOPMENT_TEAM')
+              config.build_settings.delete('PROVISIONING_PROFILE_SPECIFIER')
+              config.build_settings.delete('CODE_SIGN_ENTITLEMENTS')
+              config.build_settings.delete('CODE_SIGN_IDENTITY[sdk=iphoneos*]')
+              config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+              config.build_settings['CODE_SIGN_STYLE'] = 'Manual'
+              config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+              config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+              config.build_settings['CODE_SIGN_IDENTITY'] = ''
+              config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+            end
+          end
+
+          runner.build_configurations.each do |config|
+            config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = 'com.vpn5g.online'
+          end
+
+          extension.build_configurations.each do |config|
+            config.build_settings.merge!({
+              'APPLICATION_EXTENSION_API_ONLY' => 'YES',
+              'GENERATE_INFOPLIST_FILE' => 'NO',
+              'INFOPLIST_FILE' => 'PacketTunnel/Info.plist',
+              'PRODUCT_BUNDLE_IDENTIFIER' => 'com.vpn5g.online.PacketTunnel',
+              'PRODUCT_NAME' => '$(TARGET_NAME)',
+              'PRODUCT_MODULE_NAME' => 'PacketTunnel',
+              'SWIFT_VERSION' => '5.0',
+              'CLANG_ENABLE_MODULES' => 'YES',
+              'SKIP_INSTALL' => 'YES',
+              'TARGETED_DEVICE_FAMILY' => '1,2',
+            })
+          end
+
+          unless runner.dependencies.any? { |d| d.target == extension }
+            runner.add_dependency(extension)
+          end
+
+          embed = runner.copy_files_build_phases.find { |p| p.name == 'Embed App Extensions' }
+          embed ||= runner.new_copy_files_build_phase('Embed App Extensions')
+          embed.dst_subfolder_spec = '13'
+          unless embed.files_references.include?(extension.product_reference)
+            file = embed.add_file_reference(extension.product_reference)
+            file.settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
+          end
+
+          runner.build_phases.delete(embed)
+          thin_index = runner.build_phases.index { |p| p.display_name == 'Thin Binary' }
+          runner.build_phases.insert(thin_index || runner.build_phases.length, embed)
+          project.save
+          puts 'Configured Runner (com.vpn5g.online) and embedded PacketTunnel.'
+          RUBY
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Build sing-box native core for iOS (device arm64)
+        run: dart run sing_box_flutter build --target apple --apple-platform ios
+
+      - name: Install iOS CocoaPods
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: Analyze Dart code
+        run: flutter analyze lib --no-fatal-infos --no-fatal-warnings
+
+      - name: Build unsigned iOS Release bundle
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign --config-only
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/build/ios_derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+      - name: Package IPAs for ESign (unsigned) and TrollStore (ad-hoc with entitlements)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/ios
+
+          BUILT_APP="build/ios_derived/Build/Products/Release-iphoneos/Runner.app"
+          test -d "$BUILT_APP"
+          test -d "$BUILT_APP/PlugIns/PacketTunnel.appex"
+
+          # 1. Ad-hoc signed IPA with full entitlements for TrollStore AND ESign re-signing
+          #    (Embedding App Groups + NetworkExtension entitlements lets ESign preserve them when re-signing)
+          rm -rf build/ipa_trollstore
+          mkdir -p build/ipa_trollstore/Payload
+          cp -R "$BUILT_APP" build/ipa_trollstore/Payload/Runner.app
+
+          cat > build/ipa_trollstore/Runner.troll.entitlements <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>VPN5GONLINE.com.vpn5g.online</string>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.vpn5g.online</string>
+            </array>
+            <key>com.apple.developer.networking.networkextension</key>
+            <array>
+              <string>packet-tunnel-provider</string>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+
+          cat > build/ipa_trollstore/PacketTunnel.troll.entitlements <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>VPN5GONLINE.com.vpn5g.online.PacketTunnel</string>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.vpn5g.online</string>
+            </array>
+            <key>com.apple.developer.networking.networkextension</key>
+            <array>
+              <string>packet-tunnel-provider</string>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+
+          APP_DIR="build/ipa_trollstore/Payload/Runner.app"
+          if [ -d "$APP_DIR/Frameworks" ]; then
+            find "$APP_DIR/Frameworks" -maxdepth 2 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - {} \;
+          fi
+          codesign --force --sign - --entitlements build/ipa_trollstore/PacketTunnel.troll.entitlements "$APP_DIR/PlugIns/PacketTunnel.appex"
+          codesign --force --sign - --entitlements build/ipa_trollstore/Runner.troll.entitlements "$APP_DIR"
+
+          (cd build/ipa_trollstore && zip -qr ../../dist/ios/VPN5G.ONLINE-TrollStore.ipa Payload)
+
+          # 2. ESign-ready IPA (same embedded entitlements, without fake application-identifier so ESign substitutes your P12 profile cleanly)
+          rm -rf build/ipa_esign
+          mkdir -p build/ipa_esign/Payload
+          cp -R "$BUILT_APP" build/ipa_esign/Payload/Runner.app
+
+          cat > build/ipa_esign/ESign.entitlements <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.vpn5g.online</string>
+            </array>
+            <key>com.apple.developer.networking.networkextension</key>
+            <array>
+              <string>packet-tunnel-provider</string>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+
+          ESIGN_APP="build/ipa_esign/Payload/Runner.app"
+          codesign --force --sign - --entitlements build/ipa_esign/ESign.entitlements "$ESIGN_APP/PlugIns/PacketTunnel.appex"
+          codesign --force --sign - --entitlements build/ipa_esign/ESign.entitlements "$ESIGN_APP"
+          (cd build/ipa_esign && zip -qr ../../dist/ios/VPN5G.ONLINE-ESign.ipa Payload)
+          ls -lh dist/ios
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VPN5G.ONLINE-iOS-IPA
+          path: dist/ios/*.ipa
+
+  build-windows:
+    name: Build Windows Installer (sing-box + Wintun x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Windows scaffold, icon & Administrator manifest
+        shell: pwsh
+        run: |
+          flutter create --platforms=windows --org com.vpn5g --project-name vpn5g_online .
+          if (Test-Path test) { Remove-Item -Recurse -Force test }
+
+          # Patch window title & compact desktop size (460x780)
+          $mainCpp = Get-Content -Raw "windows/runner/main.cpp"
+          $mainCpp = $mainCpp -replace 'L"vpn5g_online"', 'L"VPN5G.ONLINE"'
+          $mainCpp = $mainCpp -replace 'Win32Window::Size size\(1280, 720\);', 'Win32Window::Size size(460, 780);'
+          Set-Content -Path "windows/runner/main.cpp" -Value $mainCpp -Encoding utf8NoBOM
+
+          # Embed UAC requireAdministrator manifest for Wintun VPN adapter
+          @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <application xmlns="urn:schemas-microsoft-com:asm.v3">
+              <windowsSettings>
+                <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+              </windowsSettings>
+            </application>
+            <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+              <security>
+                <requestedPrivileges>
+                  <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+                </requestedPrivileges>
+              </security>
+            </trustInfo>
+            <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+              <application>
+                <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+              </application>
+            </compatibility>
+          </assembly>
+          '@ | Set-Content -Path "windows/runner/runner.exe.manifest" -Encoding utf8NoBOM
+
+          # Suppress MSVC's default asInvoker UAC fragment so mt.exe merges runner.exe.manifest cleanly
+          Add-Content -Path "windows/runner/CMakeLists.txt" -Value "`nif(MSVC)`n  target_link_options(`${BINARY_NAME} PRIVATE `"/MANIFESTUAC:NO`")`nendif()`n"
+
+          # Generate crisp Windows .ico from assets/icon/app_icon.png
+          python -m pip install --quiet pillow
+          python -c "from PIL import Image; img = Image.open('assets/icon/app_icon.png').convert('RGBA'); img.save('windows/runner/resources/app_icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Build sing-box + Wintun native core for Windows x64
+        run: dart run sing_box_flutter build --target windows --windows-arch amd64
+
+      - name: Analyze Dart code
+        run: flutter analyze lib --no-fatal-infos --no-fatal-warnings
+
+      - name: Build Windows Release bundle
+        run: flutter build windows --release
+
+      - name: Bundle official sing-box.exe (v1.14.9) & Wintun driver (0.14.1)
+        shell: pwsh
+        run: |
+          $sbUrl = "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip"
+          Invoke-WebRequest -Uri $sbUrl -OutFile "build\sing-box-win.zip"
+          Expand-Archive -Path "build\sing-box-win.zip" -DestinationPath "build\sing-box-win" -Force
+          $sbExe = Get-ChildItem -Path "build\sing-box-win" -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+          if (-not $sbExe) { throw "sing-box.exe not found in release zip" }
+          Copy-Item -Path $sbExe.FullName -Destination "build\windows\x64\runner\Release\sing-box.exe" -Force
+
+          $wtUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri $wtUrl -OutFile "build\wintun.zip"
+          Expand-Archive -Path "build\wintun.zip" -DestinationPath "build\wintun" -Force
+          $wtDll = "build\wintun\wintun\bin\amd64\wintun.dll"
+          if (-not (Test-Path $wtDll)) { throw "wintun.dll not found in wintun-0.14.1.zip" }
+          Copy-Item -Path $wtDll -Destination "build\windows\x64\runner\Release\wintun.dll" -Force
+
+          Get-Item "build\windows\x64\runner\Release\sing-box.exe", "build\windows\x64\runner\Release\wintun.dll" | Select-Object FullName, Length
+
+      - name: Package Windows Installer (VPN5G.ONLINE-Setup-x64.exe)
+        shell: pwsh
+        run: |
+          $releaseDir = Resolve-Path "build\windows\x64\runner\Release"
+          if (-not (Test-Path "$releaseDir\vpn5g_online.exe")) { throw "Missing vpn5g_online.exe" }
+          if (-not (Test-Path "$releaseDir\sing-box.exe")) { throw "Missing sing-box.exe" }
+
+          New-Item -ItemType Directory -Force -Path "dist\windows" | Out-Null
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+
+          $iconPath = Resolve-Path "windows\runner\resources\app_icon.ico"
+          $outDir = Resolve-Path "dist\windows"
+
+          @"
+          [Setup]
+          AppId={{7B6F1C94-9E51-4A84-B67D-5F3B2E99A510}
+          AppName=VPN5G.ONLINE
+          AppVersion=2.0.0
+          AppPublisher=VPN5G.ONLINE
+          AppPublisherURL=https://vpn5g.online
+          DefaultDirName={autopf}\VPN5G.ONLINE
+          DefaultGroupName=VPN5G.ONLINE
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=admin
+          ArchitecturesInstallIn64BitMode=x64compatible
+          ArchitecturesAllowed=x64compatible
+          SetupIconFile=$iconPath
+          UninstallDisplayIcon={app}\vpn5g_online.exe
+          OutputDir=$outDir
+          OutputBaseFilename=VPN5G.ONLINE-Setup-x64
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          CloseApplications=force
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Tạo biểu tượng VPN5G.ONLINE trên Desktop"; GroupDescription: "Phím tắt:"
+
+          [Files]
+          Source: "$releaseDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{autoprograms}\VPN5G.ONLINE"; Filename: "{app}\vpn5g_online.exe"
+          Name: "{autodesktop}\VPN5G.ONLINE"; Filename: "{app}\vpn5g_online.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\vpn5g_online.exe"; Description: "Mở VPN5G.ONLINE ngay bây giờ"; Flags: nowait postinstall skipifsilent shellexec
+          "@ | Set-Content -Path "build\vpn5g_installer.iss" -Encoding utf8BOM
+
+          & $iscc "build\vpn5g_installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem "dist\windows"
+
+      - name: Upload Windows Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VPN5G.ONLINE-Windows-Setup
+          path: dist/windows/*.exe
+
+  publish-release:
+    name: Create GitHub Release (on tag v*)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-android, build-ios, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-files/VPN5G.ONLINE-Android-APK/*.apk
+            release-files/VPN5G.ONLINE-iOS-IPA/*.ipa
+            release-files/VPN5G.ONLINE-Windows-Setup/*.exe
