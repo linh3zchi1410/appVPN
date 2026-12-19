@@ -17,6 +17,7 @@ class VpnController extends ChangeNotifier {
   static const _kEmailKey = 'vpn5g_email';
   static const _kSelectedNodeNameKey = 'vpn5g_selected_node';
   static const _kConnectedAtKey = 'vpn5g_connected_at';
+  static const _kWinModeKey = 'vpn5g_win_mode';
   static const _nativeInfoChannel = MethodChannel('vpn5g/native_info');
   static const Duration _autoRefreshInterval = Duration(minutes: 30);
 
@@ -29,11 +30,13 @@ class VpnController extends ChangeNotifier {
   Timer? _autoRefreshTimer;
   Timer? _winWatchTimer;
 
-  // Windows direct official sing-box.exe runner (avoids sing_box_flutter ACL bugs)
+  // Windows direct official sing-box.exe runner (Hiddify-style System Proxy & TUN)
   Process? _winProcess;
   bool _winExternalRunning = false;
   String? _winLastError;
   bool _winManualStop = false;
+  WindowsVpnMode _windowsMode = WindowsVpnMode.systemProxy;
+  String? _windowsExitIp;
 
   bool _isBootstrapping = true;
   bool _isRefreshing = false;
@@ -76,6 +79,8 @@ class VpnController extends ChangeNotifier {
   VpnStatus get status => _status;
   String get coreVersion => _coreVersion;
   List<String> get debugLogs => List.unmodifiable(_debugLogs);
+  WindowsVpnMode get windowsMode => _windowsMode;
+  String? get windowsExitIp => _windowsExitIp;
 
   VpnServerNode? get selectedServer {
     if (_servers.isEmpty) return null;
@@ -211,11 +216,18 @@ class VpnController extends ChangeNotifier {
         _log('Windows sing-box version check error: $e');
       }
 
+      final prefs = await SharedPreferences.getInstance();
+      final savedMode = prefs.getString(_kWinModeKey);
+      if (savedMode == 'tun') {
+        _windowsMode = WindowsVpnMode.tun;
+      } else {
+        _windowsMode = WindowsVpnMode.systemProxy;
+      }
+
       // Check if an existing sing-box.exe is already running in background
       // (e.g., user closed the window with X while VPN was connected).
       if (_winProcess == null && await _isWindowsSingBoxRunning()) {
         _winExternalRunning = true;
-        final prefs = await SharedPreferences.getInstance();
         final savedTs = prefs.getInt(_kConnectedAtKey);
         _connectedAt = savedTs != null
             ? DateTime.fromMillisecondsSinceEpoch(savedTs)
@@ -224,6 +236,7 @@ class VpnController extends ChangeNotifier {
         _log('Detected existing sing-box.exe running in background — re-attached');
         _handleStatusUpdate(const VpnStatus(state: VpnConnectionState.connected));
         _startWindowsWatchTimer();
+        unawaited(_probeWindowsExitIp());
       }
       return;
     }
@@ -440,6 +453,80 @@ class VpnController extends ChangeNotifier {
     return null;
   }
 
+  /// Switches between Hiddify-style System Proxy and Full TUN mode on Windows.
+  Future<void> setWindowsMode(WindowsVpnMode mode) async {
+    if (_windowsMode == mode) return;
+    final wasConnected = isConnected;
+    _windowsMode = mode;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _kWinModeKey,
+        mode == WindowsVpnMode.tun ? 'tun' : 'systemProxy',
+      );
+    } catch (_) {}
+    _log('Windows mode switched to ${mode.name}');
+    if (wasConnected) {
+      await disconnect();
+      await connect();
+    }
+  }
+
+  /// Clears any stale Windows System Proxy (e.g., left behind by Hiddify/Clash
+  /// or a force-killed sing-box) and notifies WinINet/browsers immediately.
+  Future<void> _clearWindowsSystemProxy() async {
+    if (!Platform.isWindows) return;
+    try {
+      await Process.run('reg', const [
+        'add',
+        r'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+        '/v',
+        'ProxyEnable',
+        '/t',
+        'REG_DWORD',
+        '/d',
+        '0',
+        '/f',
+      ]);
+      // Notify Chrome/Edge/Windows immediately via WinINet InternetSetOption
+      await Process.run('powershell', const [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        r'Add-Type -Name W -Namespace N -MemberDefinition "[DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);"; [N.W]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [N.W]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null',
+      ]);
+      _log('Cleared Windows System Proxy (ProxyEnable=0)');
+    } catch (e) {
+      _log('Clear Windows System Proxy warning: $e');
+    }
+  }
+
+  /// Verifies real outbound internet connectivity through the local mixed proxy
+  /// (127.0.0.1:12334) and records the active exit IP.
+  Future<void> _probeWindowsExitIp() async {
+    if (!Platform.isWindows) return;
+    try {
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 6);
+      client.findProxy = (_) => 'PROXY 127.0.0.1:${SingBoxConfigBuilder.windowsMixedPort}';
+      final req = await client.getUrl(Uri.parse('https://api.ipify.org?format=json'));
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      final body = await resp.transform(utf8.decoder).join();
+      client.close(force: true);
+      final decoded = jsonDecode(body);
+      if (decoded is Map && decoded['ip'] != null) {
+        _windowsExitIp = decoded['ip'].toString().trim();
+        _log('Windows VPN verified! Exit IP=$_windowsExitIp');
+        notifyListeners();
+      }
+    } catch (e) {
+      _log('Exit IP probe warning: $e');
+    }
+  }
+
   Future<void> _connectWindows(VpnServerNode node) async {
     final exePath = _resolveWindowsSingBoxExe();
     if (exePath == null) {
@@ -448,10 +535,15 @@ class VpnController extends ChangeNotifier {
       );
     }
 
-    // Always clean up any previous/orphaned sing-box.exe so Wintun "VPN5G" is free
+    // Always clean up any previous/orphaned sing-box.exe & stale System Proxy
+    _windowsExitIp = null;
     await _stopWindowsProcess(forceKillAll: true, updateState: false);
 
-    final configJson = SingBoxConfigBuilder.buildConfig(node, isWindows: true);
+    final configJson = SingBoxConfigBuilder.buildConfig(
+      node,
+      isWindows: true,
+      windowsMode: _windowsMode,
+    );
     final configFile = File(
       '${Directory.systemTemp.path}${Platform.pathSeparator}vpn5g_singbox_config.json',
     );
@@ -467,7 +559,7 @@ class VpnController extends ChangeNotifier {
       );
       throw V2BoardApiException('Cấu hình sing-box không hợp lệ: $err');
     }
-    _log('Windows sing-box config check OK');
+    _log('Windows sing-box config check OK (mode=${_windowsMode.name})');
 
     // 2. Launch sing-box.exe run -c <config>
     _winManualStop = false;
@@ -520,6 +612,8 @@ class VpnController extends ChangeNotifier {
           ),
         );
       } else if (!_winManualStop) {
+        _windowsExitIp = null;
+        unawaited(_clearWindowsSystemProxy());
         _handleStatusUpdate(
           VpnStatus(
             state: VpnConnectionState.error,
@@ -527,6 +621,7 @@ class VpnController extends ChangeNotifier {
           ),
         );
       } else {
+        _windowsExitIp = null;
         _handleStatusUpdate(const VpnStatus(state: VpnConnectionState.disconnected));
       }
     });
@@ -548,6 +643,7 @@ class VpnController extends ChangeNotifier {
         _connectedAt = now;
         await _persistConnectedAt(now);
         _handleStatusUpdate(const VpnStatus(state: VpnConnectionState.connected));
+        unawaited(_probeWindowsExitIp());
       }
     } catch (e) {
       await _stopWindowsProcess(forceKillAll: true, updateState: false);
@@ -567,6 +663,7 @@ class VpnController extends ChangeNotifier {
     _winManualStop = true;
     _winProcess = null;
     _winExternalRunning = false;
+    _windowsExitIp = null;
     _winWatchTimer?.cancel();
 
     if (proc != null) {
@@ -582,7 +679,6 @@ class VpnController extends ChangeNotifier {
     if (forceKillAll || hadExternal || proc != null || await _isWindowsSingBoxRunning()) {
       try {
         await Process.run('taskkill', const ['/F', '/T', '/IM', 'sing-box.exe']);
-        // Wait briefly for Windows to release the Wintun "VPN5G" adapter
         for (var i = 0; i < 10; i++) {
           if (!await _isWindowsSingBoxRunning()) break;
           await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -590,6 +686,10 @@ class VpnController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 300));
       } catch (_) {}
     }
+
+    // Always restore Windows System Proxy (ProxyEnable=0) so browsers never
+    // get stuck pointing at a closed local proxy port!
+    await _clearWindowsSystemProxy();
 
     await _persistConnectedAt(null);
 
@@ -875,7 +975,9 @@ class VpnController extends ChangeNotifier {
       buf.writeln('Cert NetExt: $_provNetExt');
     }
     if (Platform.isWindows) {
-      buf.writeln('Engine: Official sing-box.exe (Wintun)');
+      buf.writeln('Engine: Official sing-box.exe (Hiddify-style)');
+      buf.writeln('Windows Mode: ${_windowsMode.name} (port ${SingBoxConfigBuilder.windowsMixedPort})');
+      if (_windowsExitIp != null) buf.writeln('Verified Exit IP: $_windowsExitIp');
       buf.writeln(
         'Process PID: ${_winProcess?.pid ?? (_winExternalRunning ? "running (background)" : "stopped")}',
       );
