@@ -730,11 +730,16 @@ class VpnController extends ChangeNotifier {
 
       if (sub.subscribeUrl.isNotEmpty) {
         final fetched = await _api.fetchServers(sub.subscribeUrl);
+        final filtered = Platform.isWindows
+            ? fetched
+                .where((s) => s.protocol.toUpperCase() == 'TROJAN')
+                .toList()
+            : fetched;
         final prefs = await SharedPreferences.getInstance();
         final prevName =
             selectedServer?.name ?? prefs.getString(_kSelectedNodeNameKey);
 
-        _servers = fetched;
+        _servers = filtered;
         if (prevName != null && _servers.isNotEmpty) {
           final foundIdx = _servers.indexWhere((s) => s.name == prevName);
           _selectedIndex = foundIdx >= 0 ? foundIdx : 0;
