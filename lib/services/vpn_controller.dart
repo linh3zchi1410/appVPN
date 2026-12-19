@@ -217,12 +217,8 @@ class VpnController extends ChangeNotifier {
       }
 
       final prefs = await SharedPreferences.getInstance();
-      final savedMode = prefs.getString(_kWinModeKey);
-      if (savedMode == 'tun') {
-        _windowsMode = WindowsVpnMode.tun;
-      } else {
-        _windowsMode = WindowsVpnMode.systemProxy;
-      }
+      // Always use Hiddify-style System Proxy mode on Windows
+      _windowsMode = WindowsVpnMode.systemProxy;
 
       // Check if an existing sing-box.exe is already running in background
       // (e.g., user closed the window with X while VPN was connected).
