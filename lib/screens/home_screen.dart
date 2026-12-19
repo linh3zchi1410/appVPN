@@ -6,7 +6,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../config/app_config.dart';
 import '../models/vpn_models.dart';
-import '../services/singbox_config_builder.dart';
 import '../services/vpn_controller.dart';
 import '../utils/formatters.dart';
 
@@ -593,28 +592,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ),
           ],
-          if (Platform.isWindows) ...[
-            if (connected && ctrl.windowsExitIp != null) ...[
-              const SizedBox(height: 6),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF10B981).withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.45)),
-                ),
-                child: Text(
-                  'IP hiện tại: ${ctrl.windowsExitIp}',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF6EE7B7),
-                  ),
+          if (Platform.isWindows && connected && ctrl.windowsExitIp != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              decoration: BoxDecoration(
+                color: const Color(0xFF10B981).withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.45)),
+              ),
+              child: Text(
+                'IP hiện tại: ${ctrl.windowsExitIp}',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF6EE7B7),
                 ),
               ),
-            ],
-            const SizedBox(height: 12),
-            _buildWindowsModeSelector(busy: busy),
+            ),
           ],
           const SizedBox(height: 16),
           Row(
@@ -685,68 +680,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildWindowsModeSelector({required bool busy}) {
-    final isProxy = ctrl.windowsMode == WindowsVpnMode.systemProxy;
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: GestureDetector(
-              onTap: busy ? null : () => ctrl.setWindowsMode(WindowsVpnMode.systemProxy),
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 7),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(9),
-                  gradient: isProxy
-                      ? const LinearGradient(colors: [Color(0xFF06B6D4), Color(0xFF2563EB)])
-                      : null,
-                ),
-                child: Text(
-                  'Proxy hệ thống',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w800,
-                    color: isProxy ? Colors.white : Colors.white60,
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Expanded(
-            child: GestureDetector(
-              onTap: busy ? null : () => ctrl.setWindowsMode(WindowsVpnMode.tun),
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 7),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(9),
-                  gradient: !isProxy
-                      ? const LinearGradient(colors: [Color(0xFF7C3AED), Color(0xFFEC4899)])
-                      : null,
-                ),
-                child: Text(
-                  'VPN toàn máy (TUN)',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w800,
-                    color: !isProxy ? Colors.white : Colors.white60,
-                  ),
-                ),
-              ),
-            ),
           ),
         ],
       ),
