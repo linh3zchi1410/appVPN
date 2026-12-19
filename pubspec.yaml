@@ -1,0 +1,56 @@
+name: vpn5g_online
+description: VPN5G.ONLINE official VPN client powered by sing-box (Hiddify core) for Android and iOS.
+publish_to: 'none'
+version: 2.0.0+2
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+  flutter: '>=3.47.2'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  http: ^1.2.2
+  shared_preferences: ^2.3.3
+  url_launcher: ^6.3.1
+  sing_box_flutter: ^0.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+sing_box_flutter:
+  core:
+    inbounds:
+      - tun
+    outbounds:
+      - direct
+      - block
+      - shadowsocks
+      - vmess
+      - vless
+      - trojan
+      - hysteria
+      - hysteria2
+    dns:
+      - udp
+      - tcp
+      - https
+      - local
+    transports:
+      - http
+      - ws
+      - grpc
+      - httpupgrade
+    tls:
+      - utls
+      - reality
+
+flutter:
+  config:
+    enable-swift-package-manager: false
+  uses-material-design: true
+  assets:
+    - assets/icon/app_icon.png
